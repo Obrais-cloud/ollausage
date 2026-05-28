@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""ollausage — track token usage via transparent proxy and calculate cloud API savings.
+
+Sits in front of any Ollama instance, passes every request through unchanged,
+and records the response's token counts in SQLite. Then turns that into a
+"how much would this have cost on GPT-4o / Claude / Gemini?" report.
+
+  ollausage serve --upstream http://127.0.0.1:11434 --listen 127.0.0.1:11435
+  ollausage recent             # last 20 calls
+  ollausage stats              # totals + per-model breakdown
+  ollausage savings            # estimated $ saved vs cloud providers
+
+Single file, Python stdlib only. SQLite path: $OLLAUSAGE_DB or ~/.local/share/ollausage/usage.db.
+"""
+from __future__ import annotations
+import argparse, json, os, sqlite3, sys, time, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+DB = Path(os.environ.get("OLLAUSAGE_DB",
+          str(Path.home() / ".local/share/ollausage/usage.db")))
+
+
+# Approximate cloud per-million-token pricing (USD), input / output.
+PRICING = {
+    "gpt-4o":             (5.00, 15.00),
+    "gpt-4o-mini":        (0.15, 0.60),
+    "claude-sonnet-4":   (3.00, 15.00),
+    "claude-haiku-4":    (0.80, 4.00),
+    "gemini-2.5-pro":     (1.25, 5.00),
+    "gemini-2.5-flash":   (0.075, 0.30),
+}
+
+
+def db() -> sqlite3.Connection:
+    DB.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(DB)
+    c.execute("""CREATE TABLE IF NOT EXISTS calls(
+        ts INTEGER, model TEXT, endpoint TEXT,
+        prompt_tokens INTEGER, response_tokens INTEGER,
+        elapsed_ms INTEGER
+    )""")
+    return c
+
+
+# ── proxy ────────────────────────────────────────────────────────────────────
+HOP_BY_HOP = {"connection","keep-alive","proxy-authenticate","proxy-authorization",
+              "te","trailers","transfer-encoding","upgrade","content-length"}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_GET(self):  self._proxy("GET")
+    def do_POST(self): self._proxy("POST")
+
+    def _proxy(self, method):
+        srv = self.server
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else b""
+
+        import http.client
+        h = {k:v for k,v in self.headers.items()
+             if k.lower() not in HOP_BY_HOP and k.lower() != "accept-encoding"}
+        h["Host"] = f"{srv.up_host}:{srv.up_port}"
+        if body: h["Content-Length"] = str(len(body))
+        try:
+            conn = http.client.HTTPConnection(srv.up_host, srv.up_port, timeout=600)
+            conn.request(method, self.path, body=body or None, headers=h)
+            resp = conn.getresponse()
+        except Exception as e:
+            self._error(502, f"upstream {srv.up_host}:{srv.up_port} unreachable: {e}"); return
+
+        t0 = time.time()
+        raw = resp.read()
+        ms = int((time.time() - t0) * 1000)
+
+        # log token counts if response is a single JSON with eval_count
+        try:
+            if "application/json" in (resp.getheader("Content-Type") or ""):
+                d = json.loads(raw)
+                if isinstance(d, dict) and ("eval_count" in d or "prompt_eval_count" in d):
+                    model = d.get("model", "?")
+                    pt = int(d.get("prompt_eval_count") or 0)
+                    rt = int(d.get("eval_count") or 0)
+                    if pt or rt:
+                        with db() as c:
+                            c.execute("INSERT INTO calls VALUES (?,?,?,?,?,?)",
+                                      (int(time.time()), model, self.path, pt, rt, ms))
+        except Exception:
+            pass
+
+        self.send_response(resp.status)
+        for k,v in resp.getheaders():
+            if k.lower() in HOP_BY_HOP or k.lower() == "content-length": continue
+            self.send_header(k,v)
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _error(self, code, msg):
+        b = json.dumps({"error": msg}).encode()
+        self.send_response(code); self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length",str(len(b))); self.end_headers()
+        self.wfile.write(b)
+
+
+def cmd_serve(a):
+    up = urlparse(a.upstream if "://" in a.upstream else "http://" + a.upstream)
+    host,_,port = a.listen.rpartition(":")
+    httpd = ThreadingHTTPServer((host or "127.0.0.1", int(port)), Handler)
+    httpd.up_host = up.hostname or "127.0.0.1"   # type: ignore
+    httpd.up_port = up.port or 11434             # type: ignore
+    print(f"ollausage  listen=http://{a.listen}  upstream={a.upstream}  db={DB}")
+    try: httpd.serve_forever()
+    except KeyboardInterrupt: print("\nbye")
+
+
+# ── reporting ─────────────────────────────────────────────────────────────────
+def cmd_recent(a):
+    with db() as c:
+        rows = c.execute("SELECT ts,model,endpoint,prompt_tokens,response_tokens,elapsed_ms "
+                         "FROM calls ORDER BY ts DESC LIMIT ?", (a.n,)).fetchall()
+    if not rows:
+        print("(no calls recorded yet — proxy must be in the path)"); return
+    print(f"{'when':<10} {'model':<28} {'in':>7} {'out':>7} {'ms':>6}  endpoint")
+    for ts,m,ep,pt,rt,ms in rows:
+        print(f"{time.strftime('%H:%M:%S',time.localtime(ts)):<10} "
+              f"{m[:28]:<28} {pt:>7} {rt:>7} {ms:>6}  {ep}")
+
+
+def cmd_stats(a):
+    with db() as c:
+        rows = c.execute("SELECT model, COUNT(*), SUM(prompt_tokens), SUM(response_tokens) "
+                         "FROM calls GROUP BY model ORDER BY 4 DESC").fetchall()
+        total = c.execute("SELECT SUM(prompt_tokens), SUM(response_tokens) FROM calls").fetchone()
+    if not rows:
+        print("(no calls recorded yet)"); return
+    print(f"{'model':<32} {'calls':>6} {'in':>10} {'out':>10}")
+    for m,n,pt,rt in rows:
+        print(f"{m[:32]:<32} {n:>6} {pt or 0:>10} {rt or 0:>10}")
+    pt, rt = total
+    print(f"\nTOTAL: {pt or 0:,} input + {rt or 0:,} output tokens")
+
+
+def cmd_savings(a):
+    with db() as c:
+        pt, rt = c.execute("SELECT SUM(prompt_tokens), SUM(response_tokens) FROM calls").fetchone()
+    if not pt and not rt:
+        print("(no calls recorded yet)"); return
+    pt, rt = pt or 0, rt or 0
+    print(f"Cumulative usage:  {pt:,} input + {rt:,} output tokens\n")
+    print(f"{'cloud model':<22}  {'cost if cloud (USD)':>20}")
+    print("-" * 46)
+    for m, (pin, pout) in PRICING.items():
+        cost = pt/1_000_000*pin + rt/1_000_000*pout
+        print(f"{m:<22}  {cost:>18.4f} $")
+    print("\nLocal (Ollama): your electricity + your hardware. The above is what those\n"
+          "calls would have cost via cloud APIs.")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="ollausage", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve")
+    s.add_argument("--upstream", default=os.environ.get("OLLAMA_HOST","127.0.0.1:11434"))
+    s.add_argument("--listen",   default=os.environ.get("OLLAUSAGE_LISTEN","127.0.0.1:11445"))
+    s.set_defaults(f=cmd_serve)
+    r = sub.add_parser("recent"); r.add_argument("-n", type=int, default=20); r.set_defaults(f=cmd_recent)
+    sub.add_parser("stats").set_defaults(f=cmd_stats)
+    sub.add_parser("savings").set_defaults(f=cmd_savings)
+    args = p.parse_args(argv)
+    return args.f(args) or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
